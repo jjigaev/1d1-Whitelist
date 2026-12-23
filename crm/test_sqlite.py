@@ -21,7 +21,7 @@ class SQLiteWriteTests(APITransactionTestCase):
         self.assertNotEqual(self.database.name, "db.sqlite3")
         self.company = Company.objects.create(name="First company", bin="000000000001")
 
-    def assert_parallel_conflict(self, first, second, conflict_message):
+    def post_meetings_in_parallel(self, first, second):
         start = Barrier(2)
 
         def post(payload):
@@ -41,9 +41,12 @@ class SQLiteWriteTests(APITransactionTestCase):
                 first_result, second_result = (future.result(timeout=15) for future in futures)
 
         self.assertIsNot(first_result[0], second_result[0])
-        created, rejected = sorted(
+        return sorted(
             (first_result[1], second_result[1]), key=lambda response: response.status_code,
         )
+
+    def assert_parallel_conflict(self, first, second, conflict_message):
+        created, rejected = self.post_meetings_in_parallel(first, second)
         self.assertEqual((created.status_code, rejected.status_code), (201, 409))
         self.assertEqual(rejected.json()["detail"], conflict_message)
         self.assertEqual(list(Meeting.objects.values_list("id", flat=True)), [created.json()["id"]])
@@ -59,15 +62,52 @@ class SQLiteWriteTests(APITransactionTestCase):
             "The manager already has a meeting in this time slot.",
         )
 
-    def test_parallel_requests_cannot_book_two_active_meetings_for_one_company(self):
+    def test_parallel_requests_cannot_book_overlapping_meetings_for_one_company(self):
         first = Manager.objects.create(name="First manager")
         second = Manager.objects.create(name="Second manager")
 
         self.assert_parallel_conflict(
             {"company_id": self.company.pk, "manager_id": first.pk, "starts_at": "2026-11-20T05:00:00Z"},
-            {"company_id": self.company.pk, "manager_id": second.pk, "starts_at": "2026-11-23T05:00:00Z"},
-            "The company already has an active meeting.",
+            {"company_id": self.company.pk, "manager_id": second.pk, "starts_at": "2026-11-20T05:30:00Z"},
+            "The company already has a meeting in this time slot.",
         )
+
+    def test_parallel_requests_can_book_the_same_company_on_different_days(self):
+        first = Manager.objects.create(name="First manager")
+        second = Manager.objects.create(name="Second manager")
+
+        responses = self.post_meetings_in_parallel(
+            {"company_id": self.company.pk, "manager_id": first.pk, "starts_at": "2026-11-20T05:00:00Z"},
+            {"company_id": self.company.pk, "manager_id": second.pk, "starts_at": "2026-11-23T05:00:00Z"},
+        )
+        self.assertEqual([response.status_code for response in responses], [201, 201])
+        self.assertCountEqual(
+            Meeting.objects.values_list("id", flat=True),
+            [response.json()["id"] for response in responses],
+        )
+
+    def test_exclusive_lock_returns_503_for_both_reads(self):
+        manager = Manager.objects.create(name="Manager")
+        paths = ("/companies", f"/managers/{manager.pk}/schedule?date=2026-11-20")
+        with connection.cursor() as cursor:
+            cursor.execute("PRAGMA busy_timeout")
+            original_timeout = cursor.fetchone()[0]
+            cursor.execute("PRAGMA busy_timeout = 25")
+        try:
+            with closing(sqlite3.connect(self.database)) as writer:
+                writer.execute("BEGIN EXCLUSIVE")
+                for path in paths:
+                    with self.subTest(path=path):
+                        response = self.client.get(path)
+                        self.assertEqual(response.status_code, 503)
+                        self.assertIn("detail", response.json())
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute(f"PRAGMA busy_timeout = {original_timeout}")
+
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path).status_code, 200)
 
     def test_locked_database_returns_503_without_creating_calls_or_companies(self):
         payload = {"name": "New company", "bin": "000000000002", "phone": "+7 700 000 00 02"}

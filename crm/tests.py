@@ -140,13 +140,21 @@ class CreateMeetingTests(APITestCase):
         response = self.post_meeting("2026-11-20T06:00:00Z", company_id=self.other_company.pk)
         self.assertEqual(response.status_code, 201)
 
-    def test_company_cannot_have_another_active_meeting(self):
+    def test_company_cannot_book_overlapping_meeting_with_another_manager(self):
         self.assertEqual(self.post_meeting().status_code, 201)
-        response = self.post_meeting("2026-11-23T05:00:00Z", manager_id=self.other_manager.pk)
+        response = self.post_meeting("2026-11-20T05:30:00Z", manager_id=self.other_manager.pk)
 
         self.assertEqual(response.status_code, 409)
         self.assertIn("detail", response.json())
         self.assertEqual(Meeting.objects.count(), 1)
+
+    def test_company_can_book_adjacent_meetings_and_meetings_on_different_days(self):
+        self.assertEqual(self.post_meeting().status_code, 201)
+        for starts_at in ("2026-11-20T06:00:00Z", "2026-11-23T05:00:00Z"):
+            with self.subTest(starts_at=starts_at):
+                response = self.post_meeting(starts_at, manager_id=self.other_manager.pk)
+                self.assertEqual(response.status_code, 201)
+        self.assertEqual(Meeting.objects.count(), 3)
 
     def test_cancelled_meeting_for_same_company_and_manager_does_not_block_slot(self):
         starts_at = datetime(2026, 11, 20, 5, tzinfo=UTC)
