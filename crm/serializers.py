@@ -38,7 +38,7 @@ class MeetingUpdateSerializer(serializers.Serializer):
     status = serializers.ChoiceField(choices=[Meeting.Status.CANCELLED], required=False)
 
     def validate(self, attrs):
-        if set(self.initial_data) not in ({"starts_at"}, {"status"}):
+        if not attrs or set(self.initial_data) not in ({"starts_at"}, {"status"}):
             raise serializers.ValidationError("Send either starts_at or status=cancelled by itself.")
         return attrs
 
