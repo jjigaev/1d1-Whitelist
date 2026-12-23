@@ -13,7 +13,6 @@ class DatabaseBusy(APIException):
 
 def handle_api_exception(exc, context):
     if isinstance(exc, OperationalError) and isinstance(exc.__cause__, sqlite3.OperationalError):
-        # The low byte of an extended SQLite result code is the primary code.
         primary_code = getattr(exc.__cause__, "sqlite_errorcode", 0) & 0xFF
         if primary_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             exc = DatabaseBusy()
