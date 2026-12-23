@@ -1,6 +1,6 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Barrier
@@ -12,7 +12,7 @@ from rest_framework.test import APIClient, APITransactionTestCase
 from .models import Call, Company, Manager, Meeting
 
 
-class SQLiteWriteTests(APITransactionTestCase):
+class SQLiteConcurrencyTests(APITransactionTestCase):
     now = datetime(2026, 11, 18, 5, tzinfo=UTC)
 
     def setUp(self):
@@ -69,14 +69,21 @@ class SQLiteWriteTests(APITransactionTestCase):
             "The company already has an active meeting.",
         )
 
-    def test_locked_database_returns_503_without_creating_calls_or_companies(self):
-        payload = {"name": "New company", "bin": "000000000002", "phone": "+7 700 000 00 02"}
+    @contextmanager
+    def short_busy_timeout(self):
         with connection.cursor() as cursor:
             cursor.execute("PRAGMA busy_timeout")
             original_timeout = cursor.fetchone()[0]
             cursor.execute("PRAGMA busy_timeout = 25")
-
         try:
+            yield
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute(f"PRAGMA busy_timeout = {original_timeout}")
+
+    def test_locked_database_returns_503_without_creating_calls_or_companies(self):
+        payload = {"name": "New company", "bin": "000000000002", "phone": "+7 700 000 00 02"}
+        with self.short_busy_timeout():
             for mode in ("IMMEDIATE", "EXCLUSIVE"):
                 with self.subTest(mode=mode), closing(sqlite3.connect(self.database)) as writer:
                     writer.execute(f"BEGIN {mode}")
@@ -86,11 +93,23 @@ class SQLiteWriteTests(APITransactionTestCase):
                     self.assertEqual(call.status_code, 503)
                     company = self.client.post("/companies", payload, format="json")
                     self.assertEqual(company.status_code, 503)
-        finally:
-            with connection.cursor() as cursor:
-                cursor.execute(f"PRAGMA busy_timeout = {original_timeout}")
-
         self.assertFalse(Call.objects.exists())
         self.assertEqual(Company.objects.count(), 1)
         self.company.refresh_from_db()
         self.assertEqual(self.company.status, Company.Status.NEW)
+
+    def test_exclusive_lock_returns_503_for_read_endpoints(self):
+        manager = Manager.objects.create(name="Manager")
+        routes = ("/companies", f"/managers/{manager.pk}/schedule?date=2026-11-20")
+
+        with self.short_busy_timeout(), closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            for route in routes:
+                with self.subTest(route=route):
+                    response = self.client.get(route)
+                    self.assertEqual(response.status_code, 503)
+                    self.assertEqual(response.json(), {"detail": "The database is busy. Please retry shortly."})
+
+        for route in routes:
+            with self.subTest(recovered_route=route):
+                self.assertEqual(self.client.get(route).status_code, 200)

@@ -129,3 +129,13 @@ class UpdateMeetingTests(APITestCase):
     def test_unknown_meeting_returns_not_found(self):
         response = self.client.patch("/meetings/9999", {"status": "cancelled"}, format="json")
         self.assertEqual(response.status_code, 404)
+
+    def test_blank_form_action_returns_bad_request(self):
+        for field in ("starts_at", "status"):
+            with self.subTest(field=field):
+                response = self.client.patch(self.url, {field: ""}, format="multipart")
+                self.assertEqual(response.status_code, 400)
+
+        self.meeting.refresh_from_db()
+        self.assertEqual(self.meeting.status, Meeting.Status.SCHEDULED)
+        self.assertEqual(self.meeting.starts_at, self.meeting.original_starts_at)
