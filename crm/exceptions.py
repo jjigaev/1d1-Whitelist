@@ -1,10 +1,19 @@
+import sqlite3
+
 from django.db import OperationalError
+from rest_framework import status
+from rest_framework.exceptions import APIException
 from rest_framework.views import exception_handler
 
-from .services import DatabaseBusy, is_sqlite_lock_error
+
+class DatabaseBusy(APIException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    default_detail = "The database is busy. Please retry shortly."
 
 
 def handle_api_exception(exc, context):
-    if isinstance(exc, OperationalError) and is_sqlite_lock_error(exc):
-        exc = DatabaseBusy()
+    if isinstance(exc, OperationalError) and isinstance(exc.__cause__, sqlite3.OperationalError):
+        primary_code = getattr(exc.__cause__, "sqlite_errorcode", 0) & 0xFF
+        if primary_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            exc = DatabaseBusy()
     return exception_handler(exc, context)

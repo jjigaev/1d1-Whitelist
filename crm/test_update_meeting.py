@@ -16,10 +16,10 @@ class UpdateMeetingTests(APITestCase):
         cls.meeting = cls.make_meeting(cls.company, datetime(2026, 11, 20, 5, tzinfo=UTC))
 
     @classmethod
-    def make_meeting(cls, company, starts_at):
+    def make_meeting(cls, company, starts_at, *, manager=None):
         return Meeting.objects.create(
             company=company,
-            manager=cls.manager,
+            manager=manager or cls.manager,
             starts_at=starts_at,
             ends_at=starts_at + timedelta(hours=1),
             original_starts_at=starts_at,
@@ -91,6 +91,21 @@ class UpdateMeetingTests(APITestCase):
         self.assertEqual(replacement.status_code, 201)
         self.assertNotEqual(replacement.json()["id"], self.meeting.pk)
         self.assertEqual(Meeting.objects.get(pk=self.meeting.pk).status, Meeting.Status.CANCELLED)
+
+    def test_rescheduling_checks_company_overlap_across_managers(self):
+        other_manager = Manager.objects.create(name="Second manager")
+        other_meeting = self.make_meeting(
+            self.company, datetime(2026, 11, 20, 6, tzinfo=UTC), manager=other_manager,
+        )
+
+        conflict = self.client.patch(self.url, {"starts_at": "2026-11-20T06:30:00Z"}, format="json")
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(Meeting.objects.get(pk=self.meeting.pk).starts_at, self.meeting.starts_at)
+
+        move = self.client.patch(self.url, {"starts_at": "2026-11-20T07:00:00Z"}, format="json")
+        self.assertEqual(move.status_code, 200)
+        self.assertEqual(move.json()["starts_at"], "2026-11-20T07:00:00Z")
+        self.assertEqual(Meeting.objects.get(pk=other_meeting.pk).starts_at, self.meeting.ends_at)
 
     def test_repeat_cancellation_succeeds_but_rescheduling_cancelled_meeting_conflicts(self):
         self.assertEqual(self.client.patch(self.url, {"status": "cancelled"}, format="json").status_code, 200)
